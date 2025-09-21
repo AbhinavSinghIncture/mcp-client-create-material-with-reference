@@ -1,0 +1,14 @@
+---
+applications:
+  - name: mcp-client-material-search
+    path: ./
+    memory: 1GB
+    instances: 1
+    disk_quota: 1GB
+    buildpacks:
+      - python_buildpack
+    command: python server.py
+    env:
+      MCP_SERVER_URL: https://mcp-server-create-material-with-ref.vercel.app
+    routes:
+      - route: mcp-client-material-search.cfapps.eu10-004.hana.ondemand.com
