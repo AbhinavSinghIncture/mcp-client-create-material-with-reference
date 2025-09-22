@@ -3,9 +3,9 @@
 Material Reference Creation API - SAP BTP Cloud Foundry Deployment
 ===============================================================
 
-FastAPI wrapper for MCP client with Server-Sent Events (SSE) streaming,
+FastAPI wrapper for FastMCP client with Server-Sent Events (SSE) streaming,
 WebSocket support, memory management, and user isolation.
-Optimized for SAP BTP Cloud Foundry deployment.
+Optimized for SAP BTP Cloud Foundry deployment with proper MCP protocol.
 """
 
 import asyncio
@@ -14,7 +14,6 @@ import logging
 import os
 import sys
 import traceback
-import requests
 import uuid
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional, AsyncGenerator
@@ -31,6 +30,10 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from starlette.status import HTTP_401_UNAUTHORIZED
 
+# FastMCP Client imports - UPDATED FOR PROPER MCP PROTOCOL
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+
 # LLM imports
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -45,7 +48,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Memory and Session Management Classes
+# Memory and Session Management Classes (UNCHANGED)
 @dataclass
 class UserSession:
     """User session with memory management"""
@@ -179,9 +182,9 @@ class MemoryManager:
             "memory_usage_mb": sys.getsizeof(self.sessions) / 1024 / 1024
         }
 
-# MCP Client with Streaming Support - BTP Optimized
+# UPDATED MCP Client with Proper FastMCP Protocol - BTP Optimized
 class StreamingMaterialReferenceClient:
-    """Material Reference Client with streaming capabilities - BTP Compatible"""
+    """Material Reference Client with FastMCP streaming capabilities - BTP Compatible"""
     
     def __init__(self, mcp_server_url: str):
         self.mcp_server_url = mcp_server_url.rstrip('/')
@@ -189,6 +192,8 @@ class StreamingMaterialReferenceClient:
         self.gemini_llm = None
         self.memory_manager = MemoryManager()
         self.available_tools = []
+        self.mcp_client = None
+        self.mcp_transport = None
         
         # Load environment and initialize
         load_dotenv()
@@ -199,8 +204,23 @@ class StreamingMaterialReferenceClient:
             raise ValueError("GEMINI_API_KEY required")
         
         self._initialize_gemini()
-        self._discover_tools()
-        logger.info(f"BTP: MCP Client initialized - connecting to {self.mcp_server_url}")
+        # Initialize MCP client in async context later
+        logger.info(f"BTP: MCP Client initialized - will connect to {self.mcp_server_url}")
+    
+    async def _initialize_mcp_client(self):
+        """Initialize FastMCP client with proper transport"""
+        try:
+            if not self.mcp_client:
+                # Create streamable HTTP transport
+                self.mcp_transport = StreamableHttpTransport(url=self.mcp_endpoint)
+                self.mcp_client = Client(self.mcp_transport)
+                
+                # Discover tools
+                await self._discover_tools_async()
+                logger.info(f"BTP: FastMCP client connected to {self.mcp_server_url}")
+        except Exception as e:
+            logger.error(f"BTP: MCP client initialization failed: {e}")
+            raise
     
     def _initialize_gemini(self):
         """Initialize Gemini LLM"""
@@ -211,86 +231,88 @@ class StreamingMaterialReferenceClient:
         )
         logger.info("BTP: Gemini LLM initialized")
     
-    def _discover_tools(self):
-        """Discover MCP tools"""
+    async def _discover_tools_async(self):
+        """Discover MCP tools using proper FastMCP client"""
         try:
-            response = requests.post(
-                self.mcp_endpoint,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-                timeout=10
-            )
-            
-            if response.status_code == 200:
-                mcp_response = response.json()
-                if "result" in mcp_response:
-                    self.available_tools = mcp_response["result"].get("tools", [])
-                    logger.info(f"BTP: Discovered {len(self.available_tools)} MCP tools")
+            if self.mcp_client:
+                async with self.mcp_client:
+                    tools_result = await self.mcp_client.list_tools()
+                    self.available_tools = tools_result.tools if hasattr(tools_result, 'tools') else []
+                    logger.info(f"BTP: Discovered {len(self.available_tools)} MCP tools via FastMCP")
         except Exception as e:
             logger.error(f"BTP: Tool discovery failed: {e}")
+            self.available_tools = []
     
-    def call_mcp_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Call MCP tool - BTP optimized timeout"""
+    async def call_mcp_tool_async(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Call MCP tool using FastMCP client - BTP optimized"""
         try:
-            mcp_request = {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments}
-            }
+            # Ensure MCP client is initialized
+            await self._initialize_mcp_client()
             
-            response = requests.post(
-                self.mcp_endpoint,
-                json=mcp_request,
-                headers={"Content-Type": "application/json"},
-                timeout=25  # BTP-optimized timeout
-            )
+            if not self.mcp_client:
+                return {"success": False, "error": "MCP client not initialized"}
             
-            if response.status_code == 200:
-                mcp_response = response.json()
-                if "result" in mcp_response:
-                    content = mcp_response["result"].get("content", [])
-                    if content:
-                        tool_result = content[0].get("text", "")
-                        
-                        if tool_name == "search_materials_for_reference":
-                            try:
-                                return {"success": True, "result": json.loads(tool_result)}
-                            except json.JSONDecodeError:
-                                return {"success": True, "result": tool_result}
-                        else:
-                            return {"success": True, "result": tool_result}
+            async with self.mcp_client:
+                # Call tool using FastMCP client
+                result = await self.mcp_client.call_tool(tool_name, arguments)
                 
-                return {"success": False, "error": "Invalid response"}
-            
-            return {"success": False, "error": f"HTTP {response.status_code}"}
-            
+                # Extract result content
+                if hasattr(result, 'content') and result.content:
+                    tool_result = result.content[0].text if result.content else ""
+                    
+                    if tool_name == "search_materials_for_reference":
+                        try:
+                            parsed_result = json.loads(tool_result)
+                            return {"success": True, "result": parsed_result}
+                        except json.JSONDecodeError:
+                            return {"success": True, "result": tool_result}
+                    else:
+                        return {"success": True, "result": tool_result}
+                
+                return {"success": False, "error": "No content in response"}
+                
         except Exception as e:
-            logger.error(f"BTP: MCP tool call failed: {e}")
+            logger.error(f"BTP: FastMCP tool call failed: {e}")
             return {"success": False, "error": str(e)}
     
-    async def stream_response(self, user_message: str, user_id: str, thread_id: Optional[str] = None) -> AsyncGenerator[str, None]:
-        """Stream response with SSE format - BTP Compatible"""
+    # WRAPPER METHOD FOR BACKWARD COMPATIBILITY
+    def call_mcp_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Synchronous wrapper for async MCP tool calls"""
+        loop = None
         try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+        
+        return loop.run_until_complete(self.call_mcp_tool_async(tool_name, arguments))
+    
+    async def stream_response(self, user_message: str, user_id: str, thread_id: Optional[str] = None) -> AsyncGenerator[str, None]:
+        """Stream response with SSE format - BTP Compatible with FastMCP"""
+        try:
+            # Ensure MCP client is initialized
+            await self._initialize_mcp_client()
+            
             # Get or create session
             session = self.memory_manager.get_or_create_session(user_id, thread_id)
             
             # Initial response
-            yield f"data: {json.dumps({'type': 'session_info', 'thread_id': session.thread_id, 'user_id': user_id, 'platform': 'BTP'})}\n\n"
-            yield f"data: {json.dumps({'type': 'status', 'message': 'Processing your request on SAP BTP...'})}\n\n"
+            yield f"data: {json.dumps({'type': 'session_info', 'thread_id': session.thread_id, 'user_id': user_id, 'platform': 'BTP-FastMCP'})}\n\n"
+            yield f"data: {json.dumps({'type': 'status', 'message': 'Processing your request via FastMCP on SAP BTP...'})}\n\n"
             
-            # Process message (same logic as before)
+            # Process message (same logic as before but using async MCP calls)
             if self._is_greeting(user_message):
                 response = self._generate_greeting_response(user_message)
                 yield f"data: {json.dumps({'type': 'response', 'content': response, 'final': True})}\n\n"
                 
                 # Add to memory
-                self.memory_manager.add_message(session.thread_id, user_message, response, {"type": "greeting", "platform": "BTP"})
+                self.memory_manager.add_message(session.thread_id, user_message, response, {"type": "greeting", "platform": "BTP-FastMCP"})
                 
             elif self._should_search(user_message):
-                yield f"data: {json.dumps({'type': 'status', 'message': 'Searching for materials...'})}\n\n"
+                yield f"data: {json.dumps({'type': 'status', 'message': 'Searching for materials via FastMCP...'})}\n\n"
                 
-                # Call search tool
-                search_result = self.call_mcp_tool(
+                # Call search tool using async method
+                search_result = await self.call_mcp_tool_async(
                     "search_materials_for_reference",
                     {"user_query": user_message}
                 )
@@ -310,10 +332,10 @@ class StreamingMaterialReferenceClient:
                             yield f"data: {json.dumps({'type': 'response', 'content': response, 'final': True})}\n\n"
                     
                     # Add to memory
-                    self.memory_manager.add_message(session.thread_id, user_message, str(tool_result), {"type": "search", "platform": "BTP"})
+                    self.memory_manager.add_message(session.thread_id, user_message, str(tool_result), {"type": "search", "platform": "BTP-FastMCP"})
                 
                 else:
-                    error_response = "Search failed. Please try again."
+                    error_response = f"Search failed via FastMCP: {search_result.get('error', 'Unknown error')}"
                     yield f"data: {json.dumps({'type': 'error', 'content': error_response})}\n\n"
             
             else:
@@ -326,25 +348,25 @@ class StreamingMaterialReferenceClient:
                         selected_material = results[selection - 1]
                         material_name = selected_material.get('material_number', 'Unknown')
                         
-                        yield f"data: {json.dumps({'type': 'status', 'message': f'Creating reference for {material_name}...'})}\n\n"
+                        yield f"data: {json.dumps({'type': 'status', 'message': f'Creating reference for {material_name} via FastMCP...'})}\n\n"
                         
-                        # Call format tool
-                        format_result = self.call_mcp_tool(
+                        # Call format tool using async method
+                        format_result = await self.call_mcp_tool_async(
                             "format_selected_material_for_ui",
                             {"selected_material": selected_material}
                         )
                         
                         if format_result.get("success"):
                             formatted_output = format_result.get("result", "")
-                            response = f"✅ Material reference creation completed for {material_name}"
+                            response = f"✅ Material reference creation completed for {material_name} via FastMCP"
                             
                             yield f"data: {json.dumps({'type': 'material_created', 'material': selected_material, 'formatted_data': formatted_output, 'response': response})}\n\n"
                         else:
-                            error_response = "Material reference creation failed."
+                            error_response = f"Material reference creation failed: {format_result.get('error', 'Unknown error')}"
                             yield f"data: {json.dumps({'type': 'error', 'content': error_response})}\n\n"
                         
                         # Add to memory
-                        self.memory_manager.add_message(session.thread_id, user_message, response, {"type": "creation", "material": material_name, "platform": "BTP"})
+                        self.memory_manager.add_message(session.thread_id, user_message, response, {"type": "creation", "material": material_name, "platform": "BTP-FastMCP"})
                     else:
                         error_response = f"Invalid selection. Choose 1-{len(results)}"
                         yield f"data: {json.dumps({'type': 'error', 'content': error_response})}\n\n"
@@ -353,15 +375,16 @@ class StreamingMaterialReferenceClient:
                     yield f"data: {json.dumps({'type': 'response', 'content': rejection_response, 'final': True})}\n\n"
                     
                     # Add to memory
-                    self.memory_manager.add_message(session.thread_id, user_message, rejection_response, {"type": "rejection", "platform": "BTP"})
+                    self.memory_manager.add_message(session.thread_id, user_message, rejection_response, {"type": "rejection", "platform": "BTP-FastMCP"})
             
             # Final status
-            yield f"data: {json.dumps({'type': 'complete', 'thread_id': session.thread_id, 'platform': 'BTP'})}\n\n"
+            yield f"data: {json.dumps({'type': 'complete', 'thread_id': session.thread_id, 'platform': 'BTP-FastMCP'})}\n\n"
             
         except Exception as e:
-            logger.error(f"BTP Streaming error: {e}")
-            yield f"data: {json.dumps({'type': 'error', 'content': f'BTP System error: {str(e)}'})}\n\n"
+            logger.error(f"BTP FastMCP Streaming error: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'content': f'BTP FastMCP System error: {str(e)}'})}\n\n"
     
+    # Helper methods remain the same
     def _is_greeting(self, message: str) -> bool:
         """Check if message is greeting"""
         greetings = ['hi', 'hello', 'hey', 'good morning', 'good afternoon', 'good evening', 'thank you', 'thanks']
@@ -370,13 +393,13 @@ class StreamingMaterialReferenceClient:
     def _generate_greeting_response(self, message: str) -> str:
         """Generate greeting response"""
         if 'thank' in message.lower():
-            return "You're very welcome! Happy to help you with material reference creation on SAP BTP."
+            return "You're very welcome! Happy to help you with material reference creation via FastMCP on SAP BTP."
         elif any(word in message.lower() for word in ['hi', 'hello', 'hey']):
-            return "Hello! I'm here to help you create materials with reference to existing materials. Running on SAP BTP for enterprise reliability!"
+            return "Hello! I'm here to help you create materials with reference to existing materials. Running via FastMCP on SAP BTP for enterprise reliability!"
         elif 'good' in message.lower():
-            return "Good day! I'm ready to help you with material reference creation on SAP BTP. What can I do for you?"
+            return "Good day! I'm ready to help you with material reference creation via FastMCP on SAP BTP. What can I do for you?"
         else:
-            return "Hello! I'm here to help you create materials with reference to existing materials."
+            return "Hello! I'm here to help you create materials with reference to existing materials via FastMCP."
     
     def _should_search(self, message: str) -> bool:
         """Check if message should trigger search"""
@@ -423,31 +446,32 @@ class StreamingMaterialReferenceClient:
         response += f"\n**To select:** Type 'I want item [number]' (e.g., 'I want item 1')"
         return response
 
-# BTP-optimized MCP Client initialization
+# BTP-optimized FastMCP Client initialization
 class BTPMaterialReferenceClient(StreamingMaterialReferenceClient):
-    """BTP-optimized MCP Client"""
+    """BTP-optimized FastMCP Client"""
     
     def __init__(self):
         # Get MCP server URL from environment (supports BTP service binding)
         mcp_server_url = os.getenv("MCP_SERVER_URL", "https://mcp-server-create-material-with-ref.vercel.app")
+        # mcp_server_url="http://localhost:8000"
         super().__init__(mcp_server_url)
-        logger.info(f"BTP MCP Client initialized - connecting to {mcp_server_url}")
+        logger.info(f"BTP FastMCP Client initialized - connecting to {mcp_server_url}")
 
 # Initialize with BTP-specific client
 mcp_client = BTPMaterialReferenceClient()
 
-# FastAPI App Setup
+# FastAPI App Setup (UNCHANGED - rest of the FastAPI code remains the same)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan management"""
-    logger.info("🚀 Material Reference API starting up on SAP BTP")
+    logger.info("🚀 Material Reference API starting up on SAP BTP with FastMCP")
     yield
     logger.info("🛑 Material Reference API shutting down from SAP BTP")
 
 app = FastAPI(
-    title="Material Reference Creation API - SAP BTP",
-    description="Enterprise MCP Client with full memory persistence on SAP BTP Cloud Foundry",
-    version="2.0.0-BTP",
+    title="Material Reference Creation API - SAP BTP FastMCP",
+    description="Enterprise FastMCP Client with full memory persistence on SAP BTP Cloud Foundry",
+    version="2.0.0-BTP-FastMCP",
     lifespan=lifespan
 )
 
@@ -468,7 +492,7 @@ app.add_middleware(
 # Security
 security = HTTPBearer(auto_error=False)
 
-# Pydantic models
+# Pydantic models (UNCHANGED)
 class StreamChatRequest(BaseModel):
     message: str = Field(..., description="User message")
     user_id: str = Field(..., description="Unique user identifier")
@@ -507,17 +531,18 @@ async def verify_token(credentials: HTTPAuthorizationCredentials = Depends(secur
         return credentials.credentials
     return None
 
-# API Endpoints
+# API Endpoints (UNCHANGED except for updated descriptions)
 @app.get("/")
 async def root():
     """API information"""
     return {
-        "service": "Material Reference Creation API - SAP BTP",
-        "version": "2.0.0-BTP",
+        "service": "Material Reference Creation API - SAP BTP FastMCP",
+        "version": "2.0.0-BTP-FastMCP",
         "status": "active",
         "platform": "SAP BTP Cloud Foundry",
+        "mcp_protocol": "FastMCP Streamable HTTP",
         "memory_persistence": "enabled",
-        "features": ["streaming", "memory_management", "user_isolation", "enterprise_grade"],
+        "features": ["streaming", "memory_management", "user_isolation", "enterprise_grade", "fastmcp_protocol"],
         "endpoints": {
             "streaming": "POST /api/stream - Stream responses with SSE",
             "chat": "POST /api/chat - Standard chat endpoint", 
@@ -534,7 +559,7 @@ async def health_check():
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
         "platform": "SAP BTP Cloud Foundry",
-        "mcp_server": "connected",
+        "mcp_protocol": "FastMCP Connected",
         "sessions": len(mcp_client.memory_manager.sessions),
         "memory_persistence": "active"
     }
@@ -565,7 +590,7 @@ async def stream_chat(
             }
         )
     except Exception as e:
-        logger.error(f"BTP Streaming error: {e}")
+        logger.error(f"BTP FastMCP Streaming error: {e}")
         raise HTTPException(status_code=500, detail=f"Streaming failed: {str(e)}")
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -608,7 +633,7 @@ async def chat(
         processing_time = (datetime.now() - start_time).total_seconds()
         
         return ChatResponse(
-            response=final_response or "Request processed successfully",
+            response=final_response or "Request processed successfully via FastMCP",
             thread_id=metadata.get("thread_id", "unknown"),
             user_id=request.user_id,
             processing_time=processing_time,
@@ -616,7 +641,7 @@ async def chat(
         )
         
     except Exception as e:
-        logger.error(f"BTP Chat error: {e}")
+        logger.error(f"BTP FastMCP Chat error: {e}")
         raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
 
 @app.get("/api/users/{user_id}/sessions", response_model=SessionInfo)
@@ -672,12 +697,13 @@ if __name__ == "__main__":
     # BTP provides PORT environment variable
     port = int(os.getenv("PORT", 8080))
     
-    print("🚀 Starting MCP Client on SAP BTP Cloud Foundry")
+    print("🚀 Starting FastMCP Client on SAP BTP Cloud Foundry")
     print("=" * 60)
     print(f"🌐 API: Running on port {port}")
     print("📖 Memory Management: FULLY PERSISTENT")
     print("🔄 Streaming: SSE Enabled")
     print("🏢 Platform: SAP BTP Cloud Foundry")
+    print("🔗 MCP Protocol: FastMCP Streamable HTTP")
     print(f"🔗 MCP Server: {mcp_client.mcp_server_url}")
     print("=" * 60)
     
